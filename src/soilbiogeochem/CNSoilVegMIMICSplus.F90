@@ -643,6 +643,7 @@ contains
    integer             :: begp, endp, begc, endc
 
    logical, parameter  :: use_myc_dormancy = .true.                                     ! Set to .false. to disable mycorrhizal winter dormancy
+   logical, parameter  :: use_host_dormancy = .true.                                    ! Set to .false. to keep symbionts active while a deciduous host is dormant
 
    ! Make these parameters per soil type (sand, clay, silt) in the future if needed
    real(r8), parameter :: nh4_solubility = 0.2_r8                                       ! Amount of ammonium dissolves in soil water at saturated moisture (fraction)
@@ -693,7 +694,7 @@ contains
    real(r8)            :: scale_N_to_plant(bounds%begp:bounds%endp)                     ! Scale factor to scale N uptake to plant if it is bigger that the uptake capazitiy of plant
 
    real(r8)            :: norm_froot_prof(bounds%begp:bounds%endp,1:nlevdecomp)         ! normalized fine root profile
-   real(r8)            :: dormancy_myc(bounds%begp:bounds%endp)                         ! Mycorrhizal dormancy scalar [-] 0.001=frozen, ~1=active
+   real(r8)            :: dormancy_myc(bounds%begp:bounds%endp)                         ! Symbiont activity scalar (frozen soil + host dormancy) [-] 0.001=dormant, ~1=active
    real(r8), parameter :: myc_dormancy_min = 0.001_r8                                   ! Minimum activity in frozen soil                       [-]
 
    real(r8)            :: miner_resp_layer(bounds%begp:bounds%endp, 1:nlevdecomp)       ! Mining C respired, per patch,layer                    [gC/m3/s]
@@ -751,7 +752,8 @@ contains
       t_soisno                   => temperature_inst%t_soisno_col                                    , & ! Input: (:,:) (Kelvin) soil temperature
       availc                     => cnveg_carbonflux_inst%availc_patch                               , & ! Output:  (:) (gC/m2/s) C flux available for allocation
       npp_growth                 => cnveg_carbonflux_inst%npp_growth_patch                           , & ! Output:  (:) (gC/m2/s) Total C u for growth in FUN / MIMICSplus
-      c_allometry                => cnveg_state_inst%c_allometry_patch                               , & ! Output: [real(r8) (:)   ]  C allocation index (DIM)
+      c_allometry                => cnveg_state_inst%c_allometry_patch                               , &
+      dormant_flag               => cnveg_state_inst%dormant_flag_patch                              , & ! Input: [real(r8) (:)]  plant dormancy flag (1 = dormant), meaningful only for deciduous PFTs ! Output: [real(r8) (:)   ]  C allocation index (DIM)
       n_allometry                => cnveg_state_inst%n_allometry_patch                               , & ! Output: [real(r8) (:)   ]  N allocation index (DIM)
       plant_ndemand              => cnveg_nitrogenflux_inst%plant_ndemand_patch                      , & ! Iutput:  [real(r8) (:)]  N flux required to support initial GPP (gN/m2/s)
 
@@ -871,15 +873,19 @@ contains
          smin_no3_avail(p,j) = smin_no3_to_plant_vr(c,j) 
       end do
 
-      ! Mycorrhizal activity scalar (dormancy_myc):
-      ! Controls seasonal suppression of mycorrhizal growth, turnover and N uptake.
-      ! Computed as the fraction of the root profile located in unfrozen, wet soil, weighted by norm_froot_prof (which sums to 1.0 across all layers).
-      !
-      ! Value ranges from myc_dormancy_min (~0.001) when all soil is frozen, to 1.0 when all roots are in thawed, wet soil. In spring/autumn, when
-      ! only part of the rooting zone is thawed, the scalar reflects the fraction of roots that are active — e.g. 0.7 if 70% of roots are
-      ! in unfrozen layers.
-      ! The fixer symbiont is not affected — its temperature response is already handled by the Houlton et al. (2008) function applied to N_fixation.
-      ! Set use_myc_dormancy = .false. to disable and run with full year-round activity.
+      ! Symbiont activity scalar (dormancy_myc), applied to all symbionts (scavengers, miners, fixers):
+      ! Controls seasonal suppression of symbiont growth, turnover, N uptake / fixation and N transfer to the plant.
+      ! It combines two parts:
+      !  1) Frozen soil: fraction of the root profile located in unfrozen, wet soil, weighted by norm_froot_prof (which sums to 1.0
+      !     across all layers). Ranges from myc_dormancy_min (~0.001) when all soil is frozen, to 1.0 when all roots are in thawed,
+      !     wet soil. In spring/autumn, when only part of the rooting zone is thawed, the scalar reflects the fraction of roots that
+      !     are active, e.g. 0.7 if 70% of roots are in unfrozen layers.
+      !     Set use_myc_dormancy = .false. to disable (full activity in frozen soil).
+      !  2) Host dormancy: while a deciduous host is dormant (leaf-off, fine roots shed, no C supply) the scalar is set to
+      !     myc_dormancy_min, the same minimum activity as in frozen soil. Evergreen hosts are never dormant, so for them only
+      !     part 1 applies. dormant_flag is only updated by the deciduous phenology routines (it stays 1 from cold start for
+      !     evergreens), so it is only used for seasonal- and stress-deciduous PFTs.
+      !     Set use_host_dormancy = .false. to disable.
       if (use_myc_dormancy) then
          dormancy_myc(p) = myc_dormancy_min
          do j = 1, nlevdecomp
@@ -893,6 +899,13 @@ contains
          dormancy_myc(p) = min(dormancy_myc(p), 1.0_r8)   ! clamp to [myc_dormancy_min, 1.0]
       else
          dormancy_myc(p) = 1.0_r8   ! fully active year-round
+      end if
+
+      if (use_host_dormancy) then
+         if ((pftcon%season_decid(ivt(p)) == 1._r8 .or. pftcon%stress_decid(ivt(p)) == 1._r8) .and. &
+             dormant_flag(p) == 1._r8) then
+            dormancy_myc(p) = myc_dormancy_min
+         end if
       end if
 
    end do
@@ -1178,32 +1191,25 @@ contains
 
        do i = 1,n_symb
           if (is_active(p,i)) then
-             if (C_reservoir(p,i) .eq. 0._r8) then
-                write(iulog,*) 'WARNING: C_res_'//trim(symb_name(i))//' is 0'
-             else if (C_reservoir(p,i) < 0._r8) then 
+             ! Zero pools are a legitimate state (e.g. no plant C supply during leaf-off), only negative pools are errors
+             if (C_reservoir(p,i) < 0._r8) then
                 call endrun(msg = 'ERROR: C_res_'//trim(symb_name(i))//' is negative' // &
                     errMsg(sourcefile, __LINE__))
              endif
-       
-             if (C_biomass(p,i) .eq. 0._r8) then
-                write(iulog,*) 'WARNING: C_bio_'//trim(symb_name(i))//' is 0'
-             else if (C_biomass(p,i) < 0._r8) then 
+
+             if (C_biomass(p,i) < 0._r8) then
                 call endrun(msg = 'ERROR: C_bio_'//trim(symb_name(i))//' is negative' // &
                     errMsg(sourcefile, __LINE__))
+             endif
 
-             if (N_reservoir(p,i) .eq. 0._r8) then
-                write(iulog,*) 'WARNING: N_res_'//trim(symb_name(i))//' is 0'
-             else if (N_reservoir(p,i) < 0._r8) then 
+             if (N_reservoir(p,i) < 0._r8) then
                 call endrun(msg = 'ERROR: N_res_'//trim(symb_name(i))//' is negative' // &
                     errMsg(sourcefile, __LINE__))
              endif
-       
-             if (N_biomass(p,i) .eq. 0._r8) then
-                write(iulog,*) 'WARNING: N_bio_'//trim(symb_name(i))//' is 0'
-             else if (N_biomass(p,i) < 0._r8) then 
+
+             if (N_biomass(p,i) < 0._r8) then
                 call endrun(msg = 'ERROR: N_bio_'//trim(symb_name(i))//' is negative' // &
                     errMsg(sourcefile, __LINE__))
-             endif
              endif
           endif
        enddo
@@ -1585,13 +1591,13 @@ contains
            
             ! Calculate Nitrogen uptake by roots
             if (no3_soil (p,j) > 0.0_r8) then
-             no3_uptake(p,j) = rhizosphere_frac * ((params_inst%mimicsplus_root_no3 * dt) * (no3_soil(p,j) / (no3_soil(p,j) + params_inst%mimicsplus_km_no3)))
+             no3_uptake(p,j) = rhizosphere_frac * ((params_inst%mimicsplus_root_no3) * (no3_soil(p,j) * dt / (no3_soil(p,j) * dt + params_inst%mimicsplus_km_no3)))
             else
              no3_uptake(p,j) = 0.0_r8
             end if 
 
             if (nh4_soil (p,j) > 0.0_r8) then
-             nh4_uptake(p,j) = rhizosphere_frac * ((params_inst%mimicsplus_root_nh4 * dt) * (nh4_soil(p,j) / (nh4_soil(p,j) + params_inst%mimicsplus_km_nh4)))
+             nh4_uptake(p,j) = rhizosphere_frac * ((params_inst%mimicsplus_root_nh4) * (nh4_soil(p,j) * dt / (nh4_soil(p,j) * dt + params_inst%mimicsplus_km_nh4)))
             else
              nh4_uptake(p,j) = 0.0_r8
             end if 
@@ -1724,6 +1730,7 @@ contains
       ! LOCAL VARIABLES:
       integer                 :: p, fp, c, j                                              ! indices
       integer                 :: begp, endp
+      logical, parameter      :: use_miner_seed = .false.                                 ! .true.: 0.01 gC/m2 seed miner biomass where miners are 0 (old behaviour)
 
       real(r8), intent(in)    :: norm_froot_prof(bounds%begp:bounds%endp, 1:nlevdecomp)   ! Fraction of root desity                              [-]
       real(r8), intent(inout) :: somc_nuptake(bounds%begp:bounds%endp,1:nlevdecomp)       ! Nitrogen removed from SOMc pool into int miner pool  [gN/m3/s]
@@ -1766,8 +1773,10 @@ contains
                ! Miners per layer
                myc_biomass_layer(p,j) = C_biomass(p,i_miner) * norm_froot_prof(p,j) / col%dz(c,j)
 
-               ! this is necessary for miners when they somehow all die.
-               if (C_biomass(p,i_miner) <= 0.0_r8) then
+               ! Seed biomass (0.01 gC/m2) so that miners can recover when they somehow all die.
+               ! Switched off (use_miner_seed = .false.): with the seed, miners also mined N in patches where they are
+               ! not active (perecm = 0, e.g. c3_non-arctic_grass) and that N was never passed on to the plant.
+               if (use_miner_seed .and. C_biomass(p,i_miner) <= 0.0_r8) then
                   myc_biomass_layer(p,j) = 0.01_r8 * norm_froot_prof(p,j) / col%dz(c,j)
                endif 
 
