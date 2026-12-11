@@ -700,6 +700,21 @@ contains
    real(r8)            :: miner_resp_layer(bounds%begp:bounds%endp, 1:nlevdecomp)       ! Mining C respired, per patch,layer                    [gC/m3/s]
    real(r8), parameter :: miner_resp_frac = 0.0_r8                                      ! fraction of the non-assimilated mined C
 
+   ! Leak of symbiont N reservoirs back to soil NO3 when the plant N demand is met
+   ! (as LM4 excess_stored_N_leakage_rate, Sulman et al. 2019, where it is meant to go to soil nitrate; in the released LM4
+   ! code a typo in add_root_exudates, soil_util.F90, sends it to ammonium). Here it is split between soil NO3 and NH4
+   ! in each layer in the ratio of that layer's NO3:NH4 uptake (50/50 where there is no uptake).
+   ! Trigger: LM4 leaks when plant N stress <= 0.05 (its stored N is at target). CTSM's n_stress only reaches that floor when
+   ! plant N storage is ~2x tissue N (n_stress_max = 2), which hardly happens (e.g. 0.3 in temperate broadleaf deciduous tree patches where
+   ! the reservoirs pile up), so the leak is triggered instead when the plant-demand cap is active, i.e. the plant
+   ! already gets all the N it demands.
+   logical,  parameter :: use_res_N_leak  = .true.                                      ! .false.: N stays in the reservoirs (old behaviour)
+   real(r8), parameter :: res_N_leak_rate = 1.0_r8 / (365.0_r8 * 86400.0_r8)            ! Leak rate of the N reservoirs (1 yr-1)               [s-1]
+   real(r8)            :: N_leak(bounds%begp:bounds%endp,1:n_symb)                      ! N leaked from the reservoirs to soil NO3 and NH4      [gN/m2/s]
+   real(r8)            :: leak_vr                                                       ! reservoir N leaked in this layer                      [gN/m3/s]
+   real(r8)            :: no3_up_vr, nh4_up_vr                                          ! NO3 and NH4 uptake in this layer                      [gN/m3/s]
+   real(r8)            :: f_no3                                                         ! fraction of the leak going to NO3                     [-]
+
    ! Nstress
    real(r8)            :: n_to_plant_limit
    real(r8)            :: drain_frac                                                    ! fraction of reservoir drained this timestep           [-]
@@ -1291,6 +1306,7 @@ contains
       c = patch%column(p)
       
       n_to_plant_limit = 0.0_r8
+      N_leak(p,:)      = 0.0_r8
 
       n_to_plant_limit =  plant_ndemand(p) !gN/m2/s !+ (npool(p) / dt
       if (n_to_plant_limit < 0.0_r8 ) then
@@ -1314,6 +1330,11 @@ contains
 
         ! Since this variable is what plant actually gets, add root nitrogen here
         n_to_plant_mimicsplus(p) = N_to_plant(p,i_scav) + N_to_plant(p,i_miner) + N_to_plant(p,i_fixer) + root_N_to_plant(p)
+
+        ! Plant demand is met: the reservoirs leak N back to soil NO3, so they cannot fill up without limit
+        if (use_res_N_leak) then
+           N_leak(p,:) = N_reservoir(p,:) * res_N_leak_rate
+        end if
       endif
 
      ! RESERVOIR UPDATES
@@ -1329,6 +1350,7 @@ contains
       N_reservoir(p,i_scav) = N_reservoir(p,i_scav)   - (N_to_plant(p,i_scav) * dt)
       N_reservoir(p,i_miner) = N_reservoir(p,i_miner) - (N_to_plant(p,i_miner) * dt)
       N_reservoir(p,i_fixer) = N_reservoir(p,i_fixer) - (N_to_plant(p,i_fixer) * dt)
+      N_reservoir(p,:)       = N_reservoir(p,:)       - (N_leak(p,:) * dt)
 
       !----------------------------------------------------------------------------------------------------------------------------
        
@@ -1341,8 +1363,18 @@ contains
          N_symb_up(p,i_miner) = N_symb_up(p,i_miner) + (somc_nuptake(p,j) + somp_nuptake(p,j)) * col%dz(c,j)
          
          ! Total NO3 and NH4 soil uptake that needs to be substracted from inorganic N soil pool
-         smin_no3_to_symbiont_vr(p,j) = (no3_passiv_up(p,j) + no3_active_up(p,j) + no3_scav_up(p,j))
-         smin_nh4_to_symbiont_vr(p,j) = (nh4_passiv_up(p,j) + nh4_active_up(p,j) + nh4_scav_up(p,j))
+         ! (minus the reservoir N leaked back to soil, distributed like the roots and split between NO3 and NH4
+         !  in the ratio of this layer's uptake; can make the net fluxes negative)
+         no3_up_vr = no3_passiv_up(p,j) + no3_active_up(p,j) + no3_scav_up(p,j)
+         nh4_up_vr = nh4_passiv_up(p,j) + nh4_active_up(p,j) + nh4_scav_up(p,j)
+         if (no3_up_vr + nh4_up_vr > 0.0_r8) then
+            f_no3 = no3_up_vr / (no3_up_vr + nh4_up_vr)
+         else
+            f_no3 = 0.5_r8
+         end if
+         leak_vr = sum(N_leak(p,:)) * norm_froot_prof(p,j) / col%dz(c,j)
+         smin_no3_to_symbiont_vr(p,j) = no3_up_vr - f_no3 * leak_vr
+         smin_nh4_to_symbiont_vr(p,j) = nh4_up_vr - (1.0_r8 - f_no3) * leak_vr
 
          sminn_to_symbiont_vr(p,j) = smin_nh4_to_symbiont_vr(p,j) + smin_no3_to_symbiont_vr(p,j)
       end do
@@ -1364,6 +1396,7 @@ contains
 
                    - ((N_symb_up(p,i) * dt)                                                    &   ! input
                    - (N_to_plant(p,i) * dt)                                                    &   ! outgoing N
+                   - (N_leak(p,i) * dt)                                                        &   ! leaked to soil NO3 and NH4
                    - (total_symbiont_turnover_N(p,i) * dt * params_inst%symbiont_necromass))           ! to soil
           if (abs(errbalc) > 1.0e-10_r8 .or. abs(errbaln) > 1.0e-10_r8) then
           
