@@ -458,7 +458,7 @@ contains
             endif
            
             if (this%is_active(p,i)) then
-               this%C_biomass(p,i) = froot_carbon(p)            ! symbiont biomass is initialized with avaliable fine root carbon
+               this%C_biomass(p,i) = 100.0_r8                   ! symbiont biomass is initialized with avaliable fine root carbon
                this%C_reservoir(p,i) = 0.1_r8                   ! symbiont reservoir is initialized
                if (params_inst%mimicsplus_cn_symbionts(i) == 0.0_r8) then
                   this%N_biomass(p,i) = 0.0_r8
