@@ -74,7 +74,8 @@ module CNSoilVegMIMICSplus
   real(r8), pointer          :: scav_roi                (:)      ! [patch] Nitrogen return on C investment, scavenger symbiont [gN/gC]
   real(r8), pointer          :: fix_roi                 (:)      ! [patch] Nitrogen return on C investment, fixer symbiont     [gN/gC]
   real(r8), pointer          :: root_roi                (:)      ! [patch] Nitrogen return on C investment, active root uptake [gN/gC]
-  
+  real(r8), pointer          :: roi_smooth            (:,:)      ! [patch,4] Smoothed ROIs used for the C split (1 scav, 2 mine, 3 fix, 4 root) [gN/gC]
+
   real(r8), pointer          :: C_alloc               (:,:)      ! [patch,n_symb] Carbon allocation from plant to symbiont     [gC/m2/s]
   real(r8), pointer          :: symb_eff              (:,:)      ! [patch,n_symb] Symbiont efficiency when biomass 0           [gC/gN]
   real(r8), pointer          :: symb_growth           (:,:)      ! [patch,n_symb] Symbiotic biomass growth rate                [gC/m2/s]
@@ -202,6 +203,7 @@ contains
     allocate(this%scav_roi(begp:endp)) ; this%scav_roi(begp:endp) = 0.0_r8
     allocate(this%fix_roi(begp:endp))  ; this%fix_roi(begp:endp)  = 0.0_r8
     allocate(this%root_roi(begp:endp)) ; this%root_roi(begp:endp) = 0.0_r8
+    allocate(this%roi_smooth(begp:endp,1:4)) ; this%roi_smooth(begp:endp,1:4) = 0.0_r8
 
     allocate(this%symb_eff(begp:endp,1:n_symb))    ; this%symb_eff(begp:endp,1:n_symb)       = 0.0_r8
     allocate(this%symb_growth(begp:endp,1:n_symb)) ; this%symb_growth(begp:endp,1:n_symb)    = 0.0_r8
@@ -507,6 +509,7 @@ contains
      ! !LOCAL VARIABLES:
      integer           :: i             ! indices
      logical           :: readvar       ! determine if variable is on initial file
+     character(len=4), parameter :: roi_smooth_name(4) = ['scav', 'mine', 'fix ', 'root']
      real(r8), pointer :: data1dptr (:)
      
      !-----------------------------------------------------------------------
@@ -544,7 +547,15 @@ contains
              errMsg(sourcefile, __LINE__))
       endif
 
-   end do 
+   end do
+
+   ! Smoothed ROIs (see roi_symbionts). If not on the file they start from 0 (no endrun, so older restart files still work).
+   do i = 1,4
+      data1dptr => this%roi_smooth(:,i)
+      call restartvar(ncid=ncid, flag=flag, varname=trim('roi_smooth_'//roi_smooth_name(i)), xtype=ncd_double,  &
+      dim1name='pft', long_name=('Smoothed N return on C investment, '//roi_smooth_name(i)), units='gN/gC', &
+      interpinic_flag='interp', readvar=readvar, data=data1dptr)
+   end do
 
    end subroutine Restart
 
@@ -2020,7 +2031,13 @@ contains
    real(r8) :: mine_roi_frac                ! Miner fraction of ROI                 [-]
    real(r8) :: fix_roi_frac                 ! Fixer fraction of ROI                 [-]
    real(r8) :: root_roi_frac                !
-  
+
+   ! ROI smoothing for the C split, as LM4 (Sulman et al.; vegn_dynamics.F90, tau_smooth_marginal_gain): the fractions
+   ! use a running mean of the ROIs with time scale tau_roi_smooth. The ROIs themselves (and their output) are unchanged.
+   logical,  parameter :: use_roi_smoothing = .true.            ! switch: .false. = fractions from the current ROIs (old behaviour)
+   real(r8), parameter :: tau_roi_smooth = 30.0_r8 * 86400.0_r8 ! smoothing time scale [s] (30 days)
+   real(r8)            :: w_rs                                  ! weight of the current ROI in the running mean [-]
+
    associate( &
       is_active             => symbiont_inst%is_active             , & ! Input: [logical (:,:)] if symbiont uptake pathway is active for patch
       N_reservoir           => symbiont_inst%N_reservoir           , & ! Nitrogen reservoir in intermediate pools                       [gN/m2/s]
@@ -2033,7 +2050,8 @@ contains
       mine_roi              => symbiont_inst%mine_roi              , &
       scav_roi              => symbiont_inst%scav_roi              , &
       fix_roi               => symbiont_inst%fix_roi               , &
-      root_roi              => symbiont_inst%root_roi                &
+      root_roi              => symbiont_inst%root_roi              , &
+      roi_smooth            => symbiont_inst%roi_smooth              & ! smoothed ROIs (1 scav, 2 mine, 3 fix, 4 root)                [gN/gC]
       )
 
    !--------------------------------------------------------------------------------------------------------------------------------
@@ -2088,14 +2106,26 @@ contains
    end if 
 
    
-   ! Calculate relative fractions
-   if (scav_roi(p) + mine_roi(p) + fix_roi(p) + root_roi(p) > 0.0_r8) then
-      roi(p) = scav_roi(p) + mine_roi(p) + fix_roi(p) + root_roi(p)
+   ! Running mean of the ROIs (w_rs = 1 without smoothing, then roi_smooth = current ROIs)
+   if (use_roi_smoothing) then
+      w_rs = 1.0_r8 / (1.0_r8 + tau_roi_smooth / dt)
+   else
+      w_rs = 1.0_r8
+   end if
+   roi_smooth(p,1) = roi_smooth(p,1) * (1.0_r8 - w_rs) + scav_roi(p) * w_rs
+   roi_smooth(p,2) = roi_smooth(p,2) * (1.0_r8 - w_rs) + mine_roi(p) * w_rs
+   roi_smooth(p,3) = roi_smooth(p,3) * (1.0_r8 - w_rs) + fix_roi(p)  * w_rs
+   roi_smooth(p,4) = roi_smooth(p,4) * (1.0_r8 - w_rs) + root_roi(p) * w_rs
 
-      scav_roi_frac = scav_roi(p) / roi(p)
-      mine_roi_frac = mine_roi(p) / roi(p)
-      fix_roi_frac = fix_roi(p) / roi(p)
-      root_roi_frac = root_roi(p) / roi(p)
+   ! Calculate relative fractions
+   if (scav_roi(p) + mine_roi(p) + fix_roi(p) + root_roi(p) > 0.0_r8 .and. &
+       roi_smooth(p,1) + roi_smooth(p,2) + roi_smooth(p,3) + roi_smooth(p,4) > 0.0_r8) then
+      roi(p) = roi_smooth(p,1) + roi_smooth(p,2) + roi_smooth(p,3) + roi_smooth(p,4)
+
+      scav_roi_frac = roi_smooth(p,1) / roi(p)
+      mine_roi_frac = roi_smooth(p,2) / roi(p)
+      fix_roi_frac  = roi_smooth(p,3) / roi(p)
+      root_roi_frac = roi_smooth(p,4) / roi(p)
    else !should add up to 1
       scav_roi_frac = 0.4_r8 * 0.7_r8
       mine_roi_frac = 0.3_r8 * 0.7_r8
@@ -2103,7 +2133,7 @@ contains
       root_roi_frac = 0.3_r8
    endif 
 
-   ! Calculate carbon allocation to pathways (without smoothing filters)
+   ! Calculate carbon allocation to pathways
     C_alloc(p,i_fixer) = C_allocation_to_N_acq(p) * fix_roi_frac
     C_alloc(p,i_miner) = C_allocation_to_N_acq(p) * mine_roi_frac
     C_alloc(p,i_scav)  = C_allocation_to_N_acq(p) * scav_roi_frac
