@@ -718,6 +718,13 @@ contains
    ! Nstress
    real(r8)            :: n_to_plant_limit
    real(r8)            :: drain_frac                                                    ! fraction of reservoir drained this timestep           [-]
+
+   ! N-matched C allocation to N acquisition (FUN-like): plant growth is limited to what the current N supply can support
+   ! at target allometry; the availc that cannot be matched with N goes to N acquisition instead of N-poor tissue,
+   ! at most nacq_fmax*availc. The old rule (availc*fnalloc*n_stress) is kept as the lower bound.
+   real(r8), parameter :: nacq_fmax = 0.8_r8                                                ! max fraction of availc allocated to N acquisition     [-]
+   real(r8)            :: n_supply                                                      ! N supply to the plant (before demand cap) + retrans.  [gN/m2/s]
+   real(r8)            :: c_supported                                                   ! availc that n_supply supports at target allometry     [gC/m2/s]
    
    begp = bounds%begp; endp= bounds%endp
    dt   = get_step_size_real()
@@ -1271,6 +1278,13 @@ contains
 
       if (availc(p) > 0.0_r8) then
         C_allocation_to_N_acq(p) = availc(p)  * params_inst%mimicsplus_fnalloc * n_stress(p)
+        if (plant_ndemand(p) > 0.0_r8) then
+           ! N the plant can draw on now: symbiont + root N to plant (potential, before the demand cap) + retranslocated N
+           n_supply    = n_to_plant_mimicsplus(p) + cnveg_nitrogenflux_inst%retransn_to_npool_patch(p)
+           ! availc (incl. growth resp.) this N supports at target allometry (plant_ndemand/availc = target N:C)
+           c_supported = n_supply * availc(p) / plant_ndemand(p)
+           C_allocation_to_N_acq(p) = max(C_allocation_to_N_acq(p), min(nacq_fmax * availc(p), availc(p) - c_supported))
+        end if
         npp_growth(p) = (availc(p) - C_allocation_to_N_acq(p)) / (1.0_r8 + pftcon%grperc(ivt(p)))  ! why do we do this grwoth respiration thing here?
         C_allocation_to_N_acq(p) = availc(p) - npp_growth(p)*(1.0_r8 + pftcon%grperc(ivt(p)))
       else
