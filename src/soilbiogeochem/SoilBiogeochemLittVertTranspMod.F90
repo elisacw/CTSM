@@ -493,7 +493,7 @@ contains
                         write(iulog,*) 'source >0',c,j,s,source(c,j,s)
                      end if
                      if (j > col%nbedrock(c) .and. conc_ptr(c,j,s) > 0._r8) then
-                        write(iulog,*) 'conc_ptr >0',c,j,s,conc_ptr(c,j,s)
+                     !   write(iulog,*) 'conc_ptr >0',c,j,s,conc_ptr(c,j,s)
                      end if
                   end do
                end do
