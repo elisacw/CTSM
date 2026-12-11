@@ -1309,12 +1309,7 @@ contains
    end do
    !----------------------------------------------------------------------------------------------------------------------------
 
-   
-    call roi_symbionts(filter_soilp, filter_bgc_soilc, num_soilp, num_bgc_soilc, &
-                        bounds, symbiont_inst, root_N_active_uptake, root_N_to_plant,  &
-                        root_exudate_C(bounds%begp:bounds%endp))
-
-
+   ! Cap N to plant at plant demand (the ROI is computed after this, from the N actually delivered)
    do fp = 1,num_soilp
       p = filter_soilp(fp)
       c = patch%column(p)
@@ -1341,6 +1336,7 @@ contains
             nh4_passiv_up(p,j) = nh4_passiv_up(p,j) * scale_N_to_plant(p)
         end do
         root_N_to_plant(p) = root_N_to_plant(p) * scale_N_to_plant(p)
+        root_N_active_uptake(p) = root_N_active_uptake(p) * scale_N_to_plant(p)   ! only used for the root ROI
 
         ! Since this variable is what plant actually gets, add root nitrogen here
         n_to_plant_mimicsplus(p) = N_to_plant(p,i_scav) + N_to_plant(p,i_miner) + N_to_plant(p,i_fixer) + root_N_to_plant(p)
@@ -1350,6 +1346,18 @@ contains
            N_leak(p,:) = N_reservoir(p,:) * res_N_leak_rate
         end if
       endif
+   end do
+
+   ! Return on investment and C allocation to the symbionts, from the N actually delivered to the plant (after the cap).
+   ! Before the cap, the potential N_to_plant (reservoir * rup_veg) divided by near-zero symbiont biomass gave huge ROIs
+   ! (e.g. grass scavengers in C debt), which do not reflect what a pathway returns to the plant.
+   call roi_symbionts(filter_soilp, filter_bgc_soilc, num_soilp, num_bgc_soilc, &
+                      bounds, symbiont_inst, root_N_active_uptake, root_N_to_plant,  &
+                      root_exudate_C(bounds%begp:bounds%endp))
+
+   do fp = 1,num_soilp
+      p = filter_soilp(fp)
+      c = patch%column(p)
 
      ! RESERVOIR UPDATES
      
