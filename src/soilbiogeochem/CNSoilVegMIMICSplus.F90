@@ -715,10 +715,9 @@ contains
    ! (as LM4 excess_stored_N_leakage_rate, Sulman et al. 2019, where it is meant to go to soil nitrate; in the released LM4
    ! code a typo in add_root_exudates, soil_util.F90, sends it to ammonium). Here it is split between soil NO3 and NH4
    ! in each layer in the ratio of that layer's NO3:NH4 uptake (50/50 where there is no uptake).
-   ! Trigger: LM4 leaks when plant N stress <= 0.05 (its stored N is at target). CTSM's n_stress only reaches that floor when
-   ! plant N storage is ~2x tissue N (n_stress_max = 2), which hardly happens (e.g. 0.3 in temperate broadleaf deciduous tree patches where
-   ! the reservoirs pile up), so the leak is triggered instead when the plant-demand cap is active, i.e. the plant
-   ! already gets all the N it demands.
+   ! Trigger (as LM4): plant N stress at its minimum (n_stress <= n_stress_min, i.e. plant N storage is full) and N in the
+   ! reservoirs. Note: for woody PFTs CTSM's n_stress includes stem/coarse-root N in the denominator, so evergreen trees
+   ! (NET) rarely reach the minimum and their reservoirs hardly leak.
    logical,  parameter :: use_res_N_leak  = .true.                                      ! .false.: N stays in the reservoirs (old behaviour)
    real(r8), parameter :: res_N_leak_rate = 1.0_r8 / (365.0_r8 * 86400.0_r8)            ! Leak rate of the N reservoirs (1 yr-1)               [s-1]
    real(r8)            :: N_leak(bounds%begp:bounds%endp,1:n_symb)                      ! N leaked from the reservoirs to soil NO3 and NH4      [gN/m2/s]
@@ -1351,12 +1350,13 @@ contains
 
         ! Since this variable is what plant actually gets, add root nitrogen here
         n_to_plant_mimicsplus(p) = N_to_plant(p,i_scav) + N_to_plant(p,i_miner) + N_to_plant(p,i_fixer) + root_N_to_plant(p)
-
-        ! Plant demand is met: the reservoirs leak N back to soil NO3, so they cannot fill up without limit
-        if (use_res_N_leak) then
-           N_leak(p,:) = N_reservoir(p,:) * res_N_leak_rate
-        end if
       endif
+
+      ! Plant N storage is full (n_stress at its minimum) and the reservoirs hold N: they leak N back to the soil,
+      ! so they cannot fill up without limit
+      if (use_res_N_leak .and. n_stress(p) <= params_inst%n_stress_min) then
+         N_leak(p,:) = max(N_reservoir(p,:), 0.0_r8) * res_N_leak_rate
+      end if
    end do
 
    ! Return on investment and C allocation to the symbionts, from the N actually delivered to the plant (after the cap).
