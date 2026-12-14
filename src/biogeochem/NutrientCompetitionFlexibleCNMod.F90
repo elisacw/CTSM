@@ -1452,6 +1452,8 @@ contains
     real(r8) :: nscalar
     real(r8) :: sminn_total
     real(r8) :: substrate_term
+    real(r8) :: n_store_target    ! N needed to rebuild leaves and fine roots at target C:N (gN/m2)
+    real(r8) :: n_stored          ! plant N in storage, transfer, npool and retransn pools (gN/m2)
     real(r8) :: temp_scalar
     real(r8) :: Vmax_N
     real(r8) :: crop_phase       (bounds%begp:bounds%endp)
@@ -1506,6 +1508,12 @@ contains
          n_stress_min          => params_inst%n_stress_min           , &   ! Miminmum value of N_stress                                            []
          leafn_storage         => cnveg_nitrogenstate_inst%leafn_storage_patch              , & ! Input:  [real(r8) (:)   ]  (gN/m2) leaf N
          frootn_storage        => cnveg_nitrogenstate_inst%frootn_storage_patch              , & ! Input:  [real(r8) (:)   ]  (gN/m2) leaf N
+         leafn_xfer            => cnveg_nitrogenstate_inst%leafn_xfer_patch                 , & ! Input:  [real(r8) (:)   ]  (gN/m2) leaf N transfer
+         frootn_xfer           => cnveg_nitrogenstate_inst%frootn_xfer_patch                , & ! Input:  [real(r8) (:)   ]  (gN/m2) fine root N transfer
+         leafc_storage         => cnveg_carbonstate_inst%leafc_storage_patch                , & ! Input:  [real(r8) (:)   ]  (gC/m2) leaf C storage
+         leafc_xfer            => cnveg_carbonstate_inst%leafc_xfer_patch                   , & ! Input:  [real(r8) (:)   ]  (gC/m2) leaf C transfer
+         frootc_storage        => cnveg_carbonstate_inst%frootc_storage_patch               , & ! Input:  [real(r8) (:)   ]  (gC/m2) fine root C storage
+         frootc_xfer           => cnveg_carbonstate_inst%frootc_xfer_patch                  , & ! Input:  [real(r8) (:)   ]  (gC/m2) fine root C transfer
          npool                 => cnveg_nitrogenstate_inst%npool_patch                      , & ! Input:  [real(r8) (:)   ]  (gN/m2) temporary plant N pool
          woody                 => pftcon%woody                                 , & ! Input:  binary flag for woody lifeform (1=woody, 0=not woody)
          livestemn_storage     =>    cnveg_nitrogenstate_inst%livestemn_storage_patch  , &
@@ -1571,26 +1579,21 @@ contains
          temp_scalar=t_scalar(c,1)
          temp_scalar = min( max(0.0_r8, temp_scalar), 1.0_r8 )
 
-         ! Adding Npool or not to Nstress actually makes no difference
-         n_stress(p) = n_stress_min
-         if (woody(ivt(p)) == 1._r8) then
-            if ((leafn(p) + frootn(p) + livestemn(p) + deadstemn(p) + livecrootn(p) + deadcrootn(p)) > 0.0_r8) then
-                n_stress(p) = (n_stress_max * (leafn(p) + frootn(p) + livestemn(p) + deadstemn(p) + livecrootn(p) + deadcrootn(p))  &
-                              - (leafn_storage(p) + frootn_storage(p) + livestemn_storage(p) + deadstemn_storage(p) + livecrootn_storage(p) & 
-                              + deadcrootn_storage(p) ))                          &
-                              / (leafn(p) + frootn(p) + livestemn(p) + deadstemn(p) + livecrootn(p) + deadcrootn(p)) 
-            end if 
-             if (n_stress(p) < n_stress_min) then
-                n_stress(p) = n_stress_min
-             end if 
-         else 
-            if ((leafn(p) + frootn(p)) > 0.0_r8) then
-               n_stress(p) = (n_stress_max *(leafn(p) + frootn(p)) - (leafn_storage(p) + frootn_storage(p))) / (leafn(p) + frootn(p))
-            end if 
-            if (n_stress(p) < n_stress_min) then
-                n_stress(p) = n_stress_min
-            end if 
-         end if        
+         ! N stress as in Sulman et al. (LM4): how far the plant's stored N is below the N needed to rebuild
+         ! leaves and fine roots, n_stress = (N storage target - stored N) / N storage target, in [n_stress_min, 1].
+         ! Target: leaf + fine root C (display, storage, transfer) at target C:N.
+         ! Stored N: npool + retransn + leaf/fine root N storage and transfer pools.
+         n_store_target = 0.0_r8
+         if (pftcon%leafcn(ivt(p)) > 0.0_r8 .and. pftcon%frootcn(ivt(p)) > 0.0_r8) then
+            n_store_target = (leafc(p) + leafc_storage(p) + leafc_xfer(p)) / pftcon%leafcn(ivt(p)) &
+                           + (frootc(p) + frootc_storage(p) + frootc_xfer(p)) / pftcon%frootcn(ivt(p))
+         end if
+         n_stored = npool(p) + retransn(p) + leafn_storage(p) + leafn_xfer(p) + frootn_storage(p) + frootn_xfer(p)
+         if (n_store_target > 0.0_r8) then
+            n_stress(p) = min(1.0_r8, max(n_stress_min, (n_store_target - n_stored) / n_store_target))
+         else
+            n_stress(p) = 1.0_r8
+         end if
 
 
          if(use_fun .or. decomp_method == mimicsplus_decomp)then ! in FUN, plant_ndemand is just used as a maximum draw on soil N pools. !ECWS
